@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::error::Error;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::{env, fs, process};
 
@@ -32,13 +32,6 @@ fn write_video_times_to_file<P: AsRef<Path>>(
     Ok(())
 }
 
-fn process_args(args: &[String]) -> Option<&String> {
-    if args.len() == 1 {
-        return Some(&args[0]);
-    }
-    None
-}
-
 fn read_duration_from_video_file<P: AsRef<Path>>(path: P) -> Result<f64, Box<dyn Error>> {
     let container = matroska::open(&path)?;
     let duration = match container.info.duration {
@@ -48,87 +41,75 @@ fn read_duration_from_video_file<P: AsRef<Path>>(path: P) -> Result<f64, Box<dyn
     Ok(duration)
 }
 
-fn fill_video_times_from_dir(
-    video_times: &mut VideoTimes,
-    dir_path: &String,
-) -> Result<(), Box<dyn Error>> {
+fn fill_video_times_from_dir(video_times: &mut VideoTimes) -> Result<(), Box<dyn Error>> {
+    let cwd = env::current_dir()?;
     let mut video_files: HashSet<String> = HashSet::new();
-    let entries = fs::read_dir(dir_path)?;
-    for entry in entries {
-        let filepath = entry?.path();
-        if filepath.extension() == Some("mkv".as_ref()) || filepath.extension() == Some("mp4".as_ref()) {
-            let video_file = filepath.to_string_lossy().parse()?;
-            video_files.insert(video_file);
+
+    for entry in fs::read_dir(&cwd)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension() == Some("mkv".as_ref()) || path.extension() == Some("mp4".as_ref()) {
+            let rel_path = path.strip_prefix(&cwd)?.to_str().unwrap().to_string();
+            video_files.insert(rel_path);
         }
     }
 
-    // Remove keys representing files that are no longer present
-    for (key, _) in video_times.clone() {
-        if !key.starts_with(dir_path) {
-            continue;
-        }
-        if !video_files.contains(&key) {
-            video_times.remove(&key);
-        }
-    }
+    // Remove missing files
+    video_times.retain(|file, _| video_files.contains(file));
 
-    // Add any new files in order
+    // Add new files
     let mut video_files_ordered: Vec<String> = video_files.into_iter().collect();
     video_files_ordered.sort();
-    for video_file in video_files_ordered {
-        if !video_times.contains_key(&video_file) {
-            video_times.insert(video_file, UNKNOWN_DURATION);
+    for file in video_files_ordered {
+        video_times.entry(file).or_insert(UNKNOWN_DURATION);
+    }
+
+    Ok(())
+}
+
+fn fill_video_times_from_vlc(video_times: &mut VideoTimes) -> Result<(), Box<dyn Error>> {
+    let home = env::var("HOME")?;
+    let plist_path = Path::new(&home).join("Library/Preferences/org.videolan.vlc.plist");
+    let vlc_prefs = Value::from_file(plist_path)?;
+    let cwd = env::current_dir()?;
+
+    if let Some(recent_dict) = vlc_prefs
+        .as_dictionary()
+        .and_then(|d| d.get("recentlyPlayedMedia"))
+        .and_then(|v| v.as_dictionary())
+    {
+        for (key, val) in recent_dict {
+            if let Some(path_str) = key.strip_prefix("file://") {
+                let abs_path = PathBuf::from(path_str);
+                if let Ok(rel_path) = abs_path.strip_prefix(&cwd) {
+                    let rel_str = rel_path.to_string_lossy().into_owned();
+                    if video_times.contains_key(&rel_str) {
+                        if let Some(playtime) = val.as_signed_integer() {
+                            let current = video_times.get_mut(&rel_str).unwrap();
+                            if playtime as f64 > *current {
+                                *current = playtime as f64;
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
+
     Ok(())
 }
 
-fn fill_video_times_from_vlc(
-    video_times: &mut VideoTimes,
-    dir_path: &String,
-) -> Result<(), Box<dyn Error>> {
-    let env_home = env::var("HOME")?;
-    let vlc_preferences_path = format!("{}/Library/Preferences/org.videolan.vlc.plist", env_home);
-    let vlc_preferences = Value::from_file(vlc_preferences_path)?;
-    if let Some(recent_played_media_dict) = vlc_preferences.as_dictionary().and_then(|pref_dict| {
-        pref_dict
-            .get("recentlyPlayedMedia")
-            .and_then(|recent_media_value| recent_media_value.as_dictionary())
-    }) {
-        for (key, value) in recent_played_media_dict {
-            let video_file: String = key.trim_start_matches("file://").parse()?;
-            if !video_file.starts_with(dir_path) {
-                continue;
-            }
-            if video_times.contains_key(&video_file) {
-                let playtime = match value.as_signed_integer() {
-                    Some(value) => value as f64,
-                    _ => UNKNOWN_DURATION,
-                };
-                if let Some(target) = video_times.get_mut(&video_file) {
-                    if playtime > *target {
-                        *target = playtime;
-                    }
-                };
-            }
-        }
-    };
-    Ok(())
-}
-
-fn determine_next_video_file(video_times: &VideoTimes, dir_path: &String) -> Option<String> {
-    for (key, playtime) in video_times {
-        if !key.starts_with(dir_path) {
-            continue;
-        }
+fn determine_next_video_file(video_times: &VideoTimes) -> Option<String> {
+    for (file, playtime) in video_times {
+        let path = Path::new(file);
         if *playtime == UNKNOWN_DURATION {
-            return Some(key.clone());
+            return Some(file.clone());
         }
-        if let Ok(duration) = read_duration_from_video_file(key) {
+        if let Ok(duration) = read_duration_from_video_file(&path) {
             let progress = *playtime / duration;
-            println!("{:?} has {:?}", key, progress);
+            println!("{:?} has progress {:?}", file, progress);
             if progress <= PLAYTIME_THRESHOLD {
-                return Some(key.clone());
+                return Some(file.clone());
             }
         }
     }
@@ -136,32 +117,18 @@ fn determine_next_video_file(video_times: &VideoTimes, dir_path: &String) -> Opt
 }
 
 fn main() {
-    let args: Vec<String> = env::args().collect();
-    let (program_name, rest_of_args) = args.split_at(1);
-    let dir_path = match process_args(rest_of_args) {
-        Some(x) => x,
+    let state_path = Path::new(STATE_JSON_FILE);
+    let mut video_times = read_video_times_from_file(state_path).unwrap_or_default();
+
+    fill_video_times_from_dir(&mut video_times).unwrap();
+    fill_video_times_from_vlc(&mut video_times).unwrap();
+
+    write_video_times_to_file(state_path, &video_times).unwrap();
+
+    let video_file = match determine_next_video_file(&video_times) {
+        Some(f) => f,
         None => {
-            eprintln!("Usage: {} <dir>", program_name[0]);
-            process::exit(1);
-        }
-    };
-    let state_file = format!("{}/{}", dir_path, STATE_JSON_FILE);
-
-    let mut video_times = match read_video_times_from_file(&state_file) {
-        Ok(result) => result,
-        _ => BTreeMap::new(),
-    };
-
-    fill_video_times_from_dir(&mut video_times, dir_path).unwrap();
-
-    fill_video_times_from_vlc(&mut video_times, dir_path).unwrap();
-
-    write_video_times_to_file(&state_file, &video_times).unwrap();
-
-    let video_file = match determine_next_video_file(&video_times, dir_path) {
-        Some(x) => x,
-        None => {
-            println!("all videos watched");
+            println!("All videos watched.");
             process::exit(0);
         }
     };
