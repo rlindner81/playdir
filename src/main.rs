@@ -1,8 +1,9 @@
+use percent_encoding::percent_decode_str;
 use plist::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::error::Error;
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Write};
+use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::{env, fs, process};
@@ -15,7 +16,11 @@ const PLAYTIME_THRESHOLD: f64 = 0.75;
 type VideoTimes = BTreeMap<String, f64>;
 
 fn read_video_times_from_file<P: AsRef<Path>>(path: P) -> Result<VideoTimes, Box<dyn Error>> {
-    let file = File::open(path)?;
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(VideoTimes::new()),
+        Err(e) => return Err(e.into()),
+    };
     let reader = BufReader::new(file);
     let result = serde_json::from_reader(reader)?;
     Ok(result)
@@ -25,10 +30,19 @@ fn write_video_times_to_file<P: AsRef<Path>>(
     path: P,
     data: &VideoTimes,
 ) -> Result<(), Box<dyn Error>> {
-    let file = File::create(path)?;
+    // Write to a temp file and rename it over the target, so a crash mid-write
+    // never leaves a truncated state file behind.
+    let path = path.as_ref();
+    let mut tmp_path = path.as_os_str().to_owned();
+    tmp_path.push(".tmp");
+    let tmp_path = PathBuf::from(tmp_path);
+
+    let file = File::create(&tmp_path)?;
     let mut writer = BufWriter::new(file);
     serde_json::to_writer_pretty(&mut writer, data)?;
     writer.flush()?;
+    writer.get_ref().sync_all()?;
+    fs::rename(&tmp_path, path)?;
     Ok(())
 }
 
@@ -49,7 +63,7 @@ fn fill_video_times_from_dir(video_times: &mut VideoTimes) -> Result<(), Box<dyn
         let entry = entry?;
         let path = entry.path();
         if path.extension() == Some("mkv".as_ref()) || path.extension() == Some("mp4".as_ref()) {
-            let rel_path = path.strip_prefix(&cwd)?.to_str().unwrap().to_string();
+            let rel_path = entry.file_name().to_string_lossy().into_owned();
             video_files.insert(rel_path);
         }
     }
@@ -80,7 +94,9 @@ fn fill_video_times_from_vlc(video_times: &mut VideoTimes) -> Result<(), Box<dyn
     {
         for (key, val) in recent_dict {
             if let Some(path_str) = key.strip_prefix("file://") {
-                let abs_path = PathBuf::from(path_str);
+                // VLC stores keys as URLs, e.g. "My%20Show/S01E01.mkv".
+                let decoded = percent_decode_str(path_str).decode_utf8_lossy();
+                let abs_path = PathBuf::from(decoded.as_ref());
                 if let Ok(rel_path) = abs_path.strip_prefix(&cwd) {
                     let rel_str = rel_path.to_string_lossy().into_owned();
                     if video_times.contains_key(&rel_str) {
@@ -118,7 +134,7 @@ fn determine_next_video_file(video_times: &VideoTimes) -> Option<String> {
 
 fn main() {
     let state_path = Path::new(STATE_JSON_FILE);
-    let mut video_times = read_video_times_from_file(state_path).unwrap_or_default();
+    let mut video_times = read_video_times_from_file(state_path).unwrap();
 
     fill_video_times_from_dir(&mut video_times).unwrap();
     fill_video_times_from_vlc(&mut video_times).unwrap();
