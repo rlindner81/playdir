@@ -47,12 +47,28 @@ fn write_video_times_to_file<P: AsRef<Path>>(
 }
 
 fn read_duration_from_video_file<P: AsRef<Path>>(path: P) -> Result<f64, Box<dyn Error>> {
-    let container = matroska::open(&path)?;
+    let path = path.as_ref();
+    match path.extension().and_then(|e| e.to_str()) {
+        Some("mkv") => read_duration_from_mkv(path),
+        Some("mp4") => read_duration_from_mp4(path),
+        _ => Err(format!("unsupported video format: {}", path.display()).into()),
+    }
+}
+
+fn read_duration_from_mkv(path: &Path) -> Result<f64, Box<dyn Error>> {
+    let container = matroska::open(path)?;
     let duration = match container.info.duration {
         Some(duration) => duration.as_secs() as f64,
         _ => UNKNOWN_DURATION,
     };
     Ok(duration)
+}
+
+fn read_duration_from_mp4(path: &Path) -> Result<f64, Box<dyn Error>> {
+    let file = File::open(path)?;
+    let size = file.metadata()?.len();
+    let mp4 = mp4::Mp4Reader::read_header(BufReader::new(file), size)?;
+    Ok(mp4.duration().as_secs() as f64)
 }
 
 fn fill_video_times_from_dir(video_times: &mut VideoTimes) -> Result<(), Box<dyn Error>> {
