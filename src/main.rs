@@ -1,162 +1,89 @@
-use percent_encoding::percent_decode_str;
-use plist::Value;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::error::Error;
-use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Write};
+use std::fs::{self, File};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::{env, fs};
 
 const VLC_PATH: &str = "vlc";
-const STATE_JSON_FILE: &str = ".playdir_state.json";
-const UNKNOWN_DURATION: f64 = -1.0;
-const PLAYTIME_THRESHOLD: f64 = 0.75;
+const STATE_FILE: &str = ".playdir_state.yaml";
 
-type VideoTimes = BTreeMap<String, f64>;
-
-fn read_video_times_from_file<P: AsRef<Path>>(path: P) -> Result<VideoTimes, Box<dyn Error>> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(VideoTimes::new()),
-        Err(e) => return Err(e.into()),
-    };
-    let reader = BufReader::new(file);
-    let result = serde_json::from_reader(reader)?;
-    Ok(result)
+#[derive(Default, Serialize, Deserialize)]
+struct State {
+    /// Video filename (relative to cwd) -> started with playdir before.
+    /// BTreeMap keeps plain sorted filename order, which is the play order.
+    #[serde(default)]
+    watched: BTreeMap<String, bool>,
 }
 
-fn write_video_times_to_file<P: AsRef<Path>>(
-    path: P,
-    data: &VideoTimes,
-) -> Result<(), Box<dyn Error>> {
+fn read_state(path: &Path) -> Result<State, Box<dyn Error>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(serde_yaml_ng::from_str(&text)?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(State::default()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn write_state(path: &Path, state: &State) -> Result<(), Box<dyn Error>> {
     // Write to a temp file and rename it over the target, so a crash mid-write
     // never leaves a truncated state file behind.
-    let path = path.as_ref();
     let mut tmp_path = path.as_os_str().to_owned();
     tmp_path.push(".tmp");
     let tmp_path = PathBuf::from(tmp_path);
 
-    let file = File::create(&tmp_path)?;
-    let mut writer = BufWriter::new(file);
-    serde_json::to_writer_pretty(&mut writer, data)?;
+    let mut writer = BufWriter::new(File::create(&tmp_path)?);
+    serde_yaml_ng::to_writer(&mut writer, state)?;
     writer.flush()?;
     writer.get_ref().sync_all()?;
     fs::rename(&tmp_path, path)?;
     Ok(())
 }
 
-fn read_duration_from_video_file<P: AsRef<Path>>(path: P) -> Result<f64, Box<dyn Error>> {
-    let path = path.as_ref();
-    match path.extension().and_then(|e| e.to_str()) {
-        Some("mkv") => read_duration_from_mkv(path),
-        Some("mp4") => read_duration_from_mp4(path),
-        _ => Err(format!("unsupported video format: {}", path.display()).into()),
-    }
-}
-
-fn read_duration_from_mkv(path: &Path) -> Result<f64, Box<dyn Error>> {
-    let container = matroska::open(path)?;
-    let duration = match container.info.duration {
-        Some(duration) => duration.as_secs() as f64,
-        _ => UNKNOWN_DURATION,
-    };
-    Ok(duration)
-}
-
-fn read_duration_from_mp4(path: &Path) -> Result<f64, Box<dyn Error>> {
-    let file = File::open(path)?;
-    let size = file.metadata()?.len();
-    let mp4 = mp4::Mp4Reader::read_header(BufReader::new(file), size)?;
-    Ok(mp4.duration().as_secs() as f64)
-}
-
-fn fill_video_times_from_dir(video_times: &mut VideoTimes) -> Result<(), Box<dyn Error>> {
-    let cwd = env::current_dir()?;
-    let mut video_files: HashSet<String> = HashSet::new();
-
-    for entry in fs::read_dir(&cwd)? {
+fn sync_with_dir(state: &mut State) -> Result<(), Box<dyn Error>> {
+    let mut video_files = HashSet::new();
+    for entry in fs::read_dir(".")? {
         let entry = entry?;
         let path = entry.path();
-        if path.extension() == Some("mkv".as_ref()) || path.extension() == Some("mp4".as_ref()) {
-            let rel_path = entry.file_name().to_string_lossy().into_owned();
-            video_files.insert(rel_path);
+        let is_video = matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("mkv" | "mp4")
+        );
+        if is_video && path.is_file() {
+            video_files.insert(entry.file_name().to_string_lossy().into_owned());
         }
     }
 
-    // Remove missing files
-    video_times.retain(|file, _| video_files.contains(file));
-
-    // Add new files
+    state.watched.retain(|file, _| video_files.contains(file));
     for file in video_files {
-        video_times.entry(file).or_insert(UNKNOWN_DURATION);
+        state.watched.entry(file).or_insert(false);
     }
-
     Ok(())
-}
-
-fn fill_video_times_from_vlc(video_times: &mut VideoTimes) -> Result<(), Box<dyn Error>> {
-    let home = env::var("HOME")?;
-    let plist_path = Path::new(&home).join("Library/Preferences/org.videolan.vlc.plist");
-    let vlc_prefs = Value::from_file(plist_path)?;
-    let cwd = env::current_dir()?;
-
-    if let Some(recent_dict) = vlc_prefs
-        .as_dictionary()
-        .and_then(|d| d.get("recentlyPlayedMedia"))
-        .and_then(|v| v.as_dictionary())
-    {
-        for (key, val) in recent_dict {
-            if let Some(path_str) = key.strip_prefix("file://") {
-                // VLC stores keys as URLs, e.g. "My%20Show/S01E01.mkv".
-                let decoded = percent_decode_str(path_str).decode_utf8_lossy();
-                let abs_path = PathBuf::from(decoded.as_ref());
-                if let Ok(rel_path) = abs_path.strip_prefix(&cwd) {
-                    let rel_str = rel_path.to_string_lossy().into_owned();
-                    if let (Some(current), Some(playtime)) =
-                        (video_times.get_mut(&rel_str), val.as_signed_integer())
-                    {
-                        *current = current.max(playtime as f64);
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(())
-}
-
-fn determine_next_video_file(video_times: &VideoTimes) -> Option<String> {
-    for (file, playtime) in video_times {
-        let path = Path::new(file);
-        if *playtime == UNKNOWN_DURATION {
-            return Some(file.clone());
-        }
-        if let Ok(duration) = read_duration_from_video_file(path) {
-            let progress = *playtime / duration;
-            println!("{:?} has progress {:?}", file, progress);
-            if progress <= PLAYTIME_THRESHOLD {
-                return Some(file.clone());
-            }
-        }
-    }
-    None
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let state_path = Path::new(STATE_JSON_FILE);
-    let mut video_times = read_video_times_from_file(state_path)?;
+    let state_path = Path::new(STATE_FILE);
+    let mut state = read_state(state_path)?;
+    sync_with_dir(&mut state)?;
 
-    fill_video_times_from_dir(&mut video_times)?;
-    fill_video_times_from_vlc(&mut video_times)?;
+    let next = state
+        .watched
+        .iter_mut()
+        .find(|(_, watched)| !**watched)
+        .map(|(file, watched)| {
+            *watched = true;
+            file.clone()
+        });
 
-    write_video_times_to_file(state_path, &video_times)?;
+    // Persist before launching, so the file counts as watched once started.
+    write_state(state_path, &state)?;
 
-    let Some(video_file) = determine_next_video_file(&video_times) else {
+    let Some(video_file) = next else {
         println!("All videos watched.");
         return Ok(());
     };
 
+    println!("Playing {video_file}");
     Command::new(VLC_PATH)
         .arg("--no-fullscreen")
         .arg("--playlist-autostart")
