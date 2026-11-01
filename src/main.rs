@@ -6,7 +6,7 @@ use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::{env, fs, process};
+use std::{env, fs};
 
 const VLC_PATH: &str = "vlc";
 const STATE_JSON_FILE: &str = ".playdir_state.json";
@@ -88,9 +88,7 @@ fn fill_video_times_from_dir(video_times: &mut VideoTimes) -> Result<(), Box<dyn
     video_times.retain(|file, _| video_files.contains(file));
 
     // Add new files
-    let mut video_files_ordered: Vec<String> = video_files.into_iter().collect();
-    video_files_ordered.sort();
-    for file in video_files_ordered {
+    for file in video_files {
         video_times.entry(file).or_insert(UNKNOWN_DURATION);
     }
 
@@ -115,13 +113,10 @@ fn fill_video_times_from_vlc(video_times: &mut VideoTimes) -> Result<(), Box<dyn
                 let abs_path = PathBuf::from(decoded.as_ref());
                 if let Ok(rel_path) = abs_path.strip_prefix(&cwd) {
                     let rel_str = rel_path.to_string_lossy().into_owned();
-                    if video_times.contains_key(&rel_str) {
-                        if let Some(playtime) = val.as_signed_integer() {
-                            let current = video_times.get_mut(&rel_str).unwrap();
-                            if playtime as f64 > *current {
-                                *current = playtime as f64;
-                            }
-                        }
+                    if let (Some(current), Some(playtime)) =
+                        (video_times.get_mut(&rel_str), val.as_signed_integer())
+                    {
+                        *current = current.max(playtime as f64);
                     }
                 }
             }
@@ -137,7 +132,7 @@ fn determine_next_video_file(video_times: &VideoTimes) -> Option<String> {
         if *playtime == UNKNOWN_DURATION {
             return Some(file.clone());
         }
-        if let Ok(duration) = read_duration_from_video_file(&path) {
+        if let Ok(duration) = read_duration_from_video_file(path) {
             let progress = *playtime / duration;
             println!("{:?} has progress {:?}", file, progress);
             if progress <= PLAYTIME_THRESHOLD {
@@ -148,21 +143,18 @@ fn determine_next_video_file(video_times: &VideoTimes) -> Option<String> {
     None
 }
 
-fn main() {
+fn main() -> Result<(), Box<dyn Error>> {
     let state_path = Path::new(STATE_JSON_FILE);
-    let mut video_times = read_video_times_from_file(state_path).unwrap();
+    let mut video_times = read_video_times_from_file(state_path)?;
 
-    fill_video_times_from_dir(&mut video_times).unwrap();
-    fill_video_times_from_vlc(&mut video_times).unwrap();
+    fill_video_times_from_dir(&mut video_times)?;
+    fill_video_times_from_vlc(&mut video_times)?;
 
-    write_video_times_to_file(state_path, &video_times).unwrap();
+    write_video_times_to_file(state_path, &video_times)?;
 
-    let video_file = match determine_next_video_file(&video_times) {
-        Some(f) => f,
-        None => {
-            println!("All videos watched.");
-            process::exit(0);
-        }
+    let Some(video_file) = determine_next_video_file(&video_times) else {
+        println!("All videos watched.");
+        return Ok(());
     };
 
     Command::new(VLC_PATH)
@@ -170,6 +162,6 @@ fn main() {
         .arg("--playlist-autostart")
         .arg("--start-paused")
         .arg(&video_file)
-        .status()
-        .unwrap();
+        .status()?;
+    Ok(())
 }
