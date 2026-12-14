@@ -17,13 +17,13 @@ This file provides guidance to coding agents working with code in this repositor
 
 Each run goes through these steps in order:
 
-1. **Load state** from `.playdir_state.yaml` in the cwd. It has one key, `watched:`, a `BTreeMap<String, String>` that maps each video's filename (relative to the cwd) to the UTC ISO 8601 timestamp (`YYYY-MM-DDTHH:MM:SSZ`) when playdir started it, or `""` if not yet watched. Legacy boolean entries are also accepted (`false` becomes `""`, `true` becomes `"true"` so it stays watched). Because it is a `BTreeMap`, files are kept in plain sorted filename order, and that order is the play order. This is intentional: it matches the file order in the folder, so don't switch to natural sorting.
-2. **Sync with the directory** (`sync_with_dir`): only top-level `.mkv`/`.mp4` files in the cwd are scanned, with no recursion. Entries for files that no longer exist are removed, and new files are added as `""`. Renamed files lose their watched timestamp this way.
-3. **Pick the next file**: the first file in sorted order whose value is empty (`""`). It is stamped with the current UTC ISO 8601 timestamp right away.
+1. **Load state** from `.playdir_state.yaml` in the cwd. It has one key, `watched:`, a `BTreeMap<String, String>` that maps each watched video's filename (relative to the cwd) to the UTC ISO 8601 timestamp (`YYYY-MM-DDTHH:MM:SSZ`) when playdir started it. Unwatched files are omitted from the map. Legacy boolean entries and empty values are also accepted on read (`false`/empty are dropped as unwatched; `true` becomes `"true"` so it stays watched).
+2. **Sync with the directory** (`sync_with_dir`): only top-level `.mkv`/`.mp4` files in the cwd are scanned into a `BTreeSet` (plain sorted filename order, which is the play order — intentional, so don't switch to natural sorting), with no recursion. Entries in `watched` for files that no longer exist are removed. Renamed files lose their watched timestamp this way.
+3. **Pick the next file**: the first video file in sorted order that is not in `watched`. It is inserted into `watched` with the current UTC ISO 8601 timestamp right away.
 4. **Write state** back to disk *before* launching VLC, so the next run moves on to the following file. The write is atomic: the state goes to `.playdir_state.yaml.tmp`, is synced, then renamed over the real file.
 5. **Launch** `vlc --no-fullscreen --playlist-autostart --start-paused <file>`. The `vlc` binary must be on `PATH`.
 
-VLC progress and video durations are deliberately not read. VLC's reported playtime was unreliable. To rewatch a file, clear its value to `""` (or empty) by hand.
+VLC progress and video durations are deliberately not read. VLC's reported playtime was unreliable. To rewatch a file, delete its line from `.playdir_state.yaml` by hand.
 
 ## Gotchas
 

@@ -1,5 +1,5 @@
 use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
@@ -12,9 +12,8 @@ const STATE_FILE: &str = ".playdir_state.yaml";
 
 #[derive(Default, Serialize, Deserialize)]
 struct State {
-    /// Video filename (relative to cwd) -> UTC ISO 8601 timestamp when started,
-    /// or an empty string if not yet watched.
-    /// BTreeMap keeps plain sorted filename order, which is the play order.
+    /// Video filename (relative to cwd) -> UTC ISO 8601 timestamp when started.
+    /// Only watched files are stored; unwatched files are omitted.
     #[serde(default, deserialize_with = "deserialize_watched")]
     watched: BTreeMap<String, String>,
 }
@@ -34,13 +33,10 @@ where
     let raw = BTreeMap::<String, Entry>::deserialize(deserializer)?;
     Ok(raw
         .into_iter()
-        .map(|(file, entry)| {
-            let value = match entry {
-                Entry::Timestamp(s) => s,
-                Entry::LegacyBool(true) => "true".to_string(),
-                Entry::LegacyBool(false) | Entry::Empty => String::new(),
-            };
-            (file, value)
+        .filter_map(|(file, entry)| match entry {
+            Entry::Timestamp(s) if !s.trim().is_empty() => Some((file, s)),
+            Entry::LegacyBool(true) => Some((file, "true".to_string())),
+            Entry::Timestamp(_) | Entry::LegacyBool(false) | Entry::Empty => None,
         })
         .collect())
 }
@@ -95,8 +91,9 @@ fn write_state(path: &Path, state: &State) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn sync_with_dir(state: &mut State) -> Result<(), Box<dyn Error>> {
-    let mut video_files = HashSet::new();
+fn sync_with_dir(state: &mut State) -> Result<BTreeSet<String>, Box<dyn Error>> {
+    // BTreeSet keeps plain sorted filename order, which is the play order.
+    let mut video_files = BTreeSet::new();
     for entry in fs::read_dir(".")? {
         let entry = entry?;
         let path = entry.path();
@@ -110,30 +107,29 @@ fn sync_with_dir(state: &mut State) -> Result<(), Box<dyn Error>> {
     }
 
     state.watched.retain(|file, _| video_files.contains(file));
-    for file in video_files {
-        state.watched.entry(file).or_default();
-    }
-    Ok(())
+    Ok(video_files)
 }
 
-fn pick_next_video(state: &mut State, timestamp: &str) -> Option<String> {
-    state
-        .watched
-        .iter_mut()
-        .find(|(_, watched)| watched.trim().is_empty())
-        .map(|(file, watched)| {
-            *watched = timestamp.to_string();
-            file.clone()
-        })
+fn pick_next_video(
+    state: &mut State,
+    video_files: &BTreeSet<String>,
+    timestamp: &str,
+) -> Option<String> {
+    let next = video_files
+        .iter()
+        .find(|file| !state.watched.contains_key(file.as_str()))?
+        .clone();
+    state.watched.insert(next.clone(), timestamp.to_string());
+    Some(next)
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
     let state_path = Path::new(STATE_FILE);
     let mut state = read_state(state_path)?;
-    sync_with_dir(&mut state)?;
+    let video_files = sync_with_dir(&mut state)?;
 
     let timestamp = now_utc_iso()?;
-    let next = pick_next_video(&mut state, &timestamp);
+    let next = pick_next_video(&mut state, &video_files, &timestamp);
 
     // Persist before launching, so the file counts as watched once started.
     write_state(state_path, &state)?;
@@ -157,6 +153,10 @@ fn main() -> Result<(), Box<dyn Error>> {
 mod tests {
     use super::*;
 
+    fn video_set(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|s| (*s).to_string()).collect()
+    }
+
     #[test]
     fn formats_utc_timestamps() {
         assert_eq!(format_utc_timestamp(0), "1970-01-01T00:00:00Z");
@@ -168,7 +168,7 @@ mod tests {
     }
 
     #[test]
-    fn deserializes_timestamps_and_empty_strings() {
+    fn deserializes_timestamps_and_omits_empty_entries() {
         let yaml = "\
 watched:
   ep01.mkv: '2026-12-14T20:18:47Z'
@@ -177,35 +177,40 @@ watched:
   ep04.mkv:
 ";
         let state: State = serde_yaml_ng::from_str(yaml).unwrap();
+        assert_eq!(state.watched.len(), 2);
         assert_eq!(state.watched["ep01.mkv"], "2026-12-14T20:18:47Z");
         assert_eq!(state.watched["ep02.mkv"], "2026-12-14T21:00:00Z");
-        assert_eq!(state.watched["ep03.mkv"], "");
-        assert_eq!(state.watched["ep04.mkv"], "");
     }
 
     #[test]
-    fn migrates_legacy_booleans() {
+    fn migrates_legacy_booleans_and_picks_unwatched() {
         let yaml = "\
 watched:
   ep01.mkv: true
   ep02.mkv: false
 ";
+        let videos = video_set(&["ep01.mkv", "ep02.mkv", "ep03.mkv"]);
         let mut state: State = serde_yaml_ng::from_str(yaml).unwrap();
+        assert_eq!(state.watched.len(), 1);
         assert_eq!(state.watched["ep01.mkv"], "true");
-        assert_eq!(state.watched["ep02.mkv"], "");
 
-        let next = pick_next_video(&mut state, "2026-12-14T20:18:47Z");
+        let next = pick_next_video(&mut state, &videos, "2026-12-14T20:18:47Z");
         assert_eq!(next.as_deref(), Some("ep02.mkv"));
+        assert_eq!(state.watched.len(), 2);
         assert_eq!(state.watched["ep01.mkv"], "true");
         assert_eq!(state.watched["ep02.mkv"], "2026-12-14T20:18:47Z");
+        assert!(!state.watched.contains_key("ep03.mkv"));
 
-        // Round-trip serialized state preserves watched status.
+        // Round-trip serialized state preserves watched entries and keeps unwatched omitted.
         let serialized = serde_yaml_ng::to_string(&state).unwrap();
-        let reloaded: State = serde_yaml_ng::from_str(&serialized).unwrap();
-        assert_eq!(reloaded.watched["ep01.mkv"], "true");
-        assert_eq!(reloaded.watched["ep02.mkv"], "2026-12-14T20:18:47Z");
+        assert!(!serialized.contains("ep03.mkv"));
+        let mut reloaded: State = serde_yaml_ng::from_str(&serialized).unwrap();
         assert_eq!(
-            pick_next_video(&mut { reloaded }, "2026-12-14T21:00:00Z"),
+            pick_next_video(&mut reloaded, &videos, "2026-12-14T21:00:00Z").as_deref(),
+            Some("ep03.mkv")
+        );
+        assert_eq!(
+            pick_next_video(&mut reloaded, &videos, "2026-12-14T22:00:00Z"),
             None
         );
     }
